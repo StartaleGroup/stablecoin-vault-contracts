@@ -369,7 +369,8 @@ contract EarnVaultV2 is EarnVaultUpgradeable {
 
   /// @dev Processes one onBoostCredit() entry. Reverts (failing the whole batch) on a zero address
   ///      or a stale cycleId; returns false - having emitted BoostCreditSkipped and changed nothing
-  ///      else - when `user` is this vault or blacklisted; otherwise credits it and returns true.
+  ///      else - when `user` is this vault, is blacklisted, or `amount` is 0 (reported in that order of
+  ///      precedence); otherwise credits it and returns true.
   ///      Address-keyed on purpose: a future identity-based entry point (see contract NatSpec,
   ///      scenario B) resolves identityId -> address and calls this unchanged.
   function _creditBoostEntry(uint256 cycleId, address user, uint256 amount) internal returns (bool credited) {
