@@ -67,6 +67,11 @@ contract EarnVaultTwoStepUpgradeSoneiumFork is Test {
 
   uint256 constant BOOST_CAP_V2 = 1_000_000; // 1 USDSC, loyalty dormant
 
+  /// @dev Last Soneium block on the original V1 implementation: step 1 (V1 -> fixed V1.1) went live in
+  ///      block 30284813 + 1 on 2026-11-03. This suite rehearses the whole two-step path from the
+  ///      original V1, so it forks here by default; SONEIUM_FORK_BLOCK overrides it.
+  uint256 constant LAST_V1_BLOCK = 30_284_813;
+
   IERC20 usdsc;
   address liveV1Impl;
   address[] users;
@@ -76,7 +81,9 @@ contract EarnVaultTwoStepUpgradeSoneiumFork is Test {
       vm.skip(true);
       return;
     }
-    vm.createSelectFork(vm.envOr('SONEIUM_RPC_URL', string('https://rpc.soneium.org')));
+    vm.createSelectFork(
+      vm.envOr('SONEIUM_RPC_URL', string('https://rpc.soneium.org')), vm.envOr('SONEIUM_FORK_BLOCK', LAST_V1_BLOCK)
+    );
     usdsc = IERC20(EarnVaultUpgradeable(payable(VAULT)).asset());
     liveV1Impl = address(uint160(uint256(vm.load(VAULT, IMPL_SLOT))));
     users.push(0xAfC03035BDe20071BC930eE8112a7B4b683Cff49);
@@ -218,8 +225,9 @@ contract EarnVaultTwoStepUpgradeSoneiumFork is Test {
     assertEq(uint256(_mapSlot(address(usdsc), 15)), view_);
   }
 
-  /// @dev depositWithPermit with the real USDSC permit, including when someone submits the permit
-  ///      first: the deposit still goes through on the allowance it granted
+  /// @dev depositWithPermit with the real USDSC permit, relayed. When someone submits the permit first,
+  ///      only the token owner can still complete the deposit on the allowance it granted; a relayer
+  ///      gets PermitFailed (#89)
   function test_Step1_DepositWithPermitWorks() public {
     _upgradeToFixedV1();
     (address signer, uint256 key) = makeAddrAndKey('permitDepositor');
@@ -230,7 +238,10 @@ contract EarnVaultTwoStepUpgradeSoneiumFork is Test {
 
     (v, r, s) = _permitSig(signer, key, 200e6);
     IPermit(address(usdsc)).permit(signer, VAULT, 200e6, block.timestamp + 1 hours, v, r, s); // submitted first
-    _v().depositWithPermit(signer, 200e6, block.timestamp + 1 hours, v, r, s);
+    vm.expectRevert(IEarnVaultEventsAndErrors.PermitFailed.selector);
+    _v().depositWithPermit(signer, 200e6, block.timestamp + 1 hours, v, r, s); // relayer: no fallback
+    vm.prank(signer);
+    _v().depositWithPermit(signer, 200e6, block.timestamp + 1 hours, v, r, s); // owner: uses the allowance
     assertEq(_v().principal(signer), 400e6);
     _assertSolvent();
   }
