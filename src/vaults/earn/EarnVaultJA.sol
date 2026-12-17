@@ -20,6 +20,9 @@ import {EarnVaultV2} from './EarnVaultV2.sol';
 ///      msg.sig is the selector the proxy received (delegatecall keeps the calldata), and none of
 ///      the four exempt functions calls another pausable function, so the selector check covers
 ///      exactly those four calls.
+/// @dev Because credits keep working while paused, pause does not stop the boost keeper. To stop
+///      credits, the owner points the keeper elsewhere with setBoostKeeper(). This replaces the
+///      "halt credits via pause()" note on EarnVaultV2.onBoostCredit for this vault.
 /// @dev Intended configuration (no code involved): the yield redistributor is a dead address with no
 ///      code, so no M0 yield ever reaches this vault, the yield index never moves and the snapshot
 ///      deposit window never engages; boostRewardKeeper is a dead address, so the

@@ -6,6 +6,7 @@ import {IEarnVaultEventsAndErrors} from '../../src/interfaces/vaults/earn/IEarnV
 import {EarnVaultJA} from '../../src/vaults/earn/EarnVaultJA.sol';
 import {EarnVaultUpgradeable} from '../../src/vaults/earn/EarnVaultUpgradeable.sol';
 import {EarnVaultV2} from '../../src/vaults/earn/EarnVaultV2.sol';
+import {Initializable} from '@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol';
 import {PausableUpgradeable} from '@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol';
 import {ProxyAdmin} from '@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol';
 import {TransparentUpgradeableProxy} from '@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol';
@@ -103,14 +104,14 @@ contract EarnVaultJATest is Test {
 
   function test_Deploy_ImplementationInitializersDisabled() public {
     EarnVaultJA impl = new EarnVaultJA();
-    vm.expectRevert();
+    vm.expectRevert(Initializable.InvalidInitialization.selector);
     impl.initialize(address(usdsc), owner, DEAD, treasury, pauser, DEAD);
   }
 
   function test_Deploy_InitializeV2CannotRunAgain() public {
     address impl = address(new EarnVaultJA());
     vm.prank(admin);
-    vm.expectRevert();
+    vm.expectRevert(Initializable.InvalidInitialization.selector);
     proxyAdmin.upgradeAndCall(
       ITransparentUpgradeableProxy(address(vault)), impl, abi.encodeCall(EarnVaultV2.initializeV2, (stranger, 1))
     );
@@ -209,10 +210,10 @@ contract EarnVaultJATest is Test {
 
   function test_Pause_OnlyPauser() public {
     vm.prank(stranger);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.NotAuthorizedToPause.selector);
     vault.pause();
     vm.prank(owner);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.NotAuthorizedToPause.selector);
     vault.pause();
   }
 
@@ -230,10 +231,10 @@ contract EarnVaultJATest is Test {
 
   function test_NoYield_OnYieldRejectsEveryone() public {
     vm.prank(owner);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.NotYieldRedistributor.selector);
     vault.onYield(1e6);
     vm.prank(keeper);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.NotYieldRedistributor.selector);
     vault.onYield(1e6);
   }
 
@@ -363,10 +364,10 @@ contract EarnVaultJATest is Test {
   function test_OnBoostReward_OnlyTheDeadKeeper() public {
     _deposit(alice, 1000e6);
     vm.prank(keeper);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.NotBoostRewardKeeper.selector);
     vault.onBoostReward(address(usdsc), 1e6);
     vm.prank(owner);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.NotBoostRewardKeeper.selector);
     vault.onBoostReward(address(usdsc), 1e6);
   }
 
@@ -379,10 +380,10 @@ contract EarnVaultJATest is Test {
     vm.prank(owner);
     vault.setBlacklisted(alice, true);
     vm.prank(alice);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.AddressBlacklisted.selector);
     vault.deposit(1e6);
     vm.prank(alice);
-    vm.expectRevert();
+    vm.expectRevert(IEarnVaultEventsAndErrors.AddressBlacklisted.selector);
     vault.withdraw(1e6);
     vm.prank(owner);
     vault.setBlacklisted(alice, false);
@@ -395,6 +396,77 @@ contract EarnVaultJATest is Test {
     vm.prank(stranger);
     vault.depositWithAuthorization(payer, 250e6, va, vb, nonce, sig);
     assertEq(vault.principal(payer), 250e6);
+  }
+
+  function test_Blacklist_StillAppliesWhilePaused() public {
+    _deposit(alice, 100e6);
+    vm.prank(owner);
+    vault.setBlacklisted(alice, true);
+    _pause();
+    vm.prank(alice);
+    vm.expectRevert(IEarnVaultEventsAndErrors.AddressBlacklisted.selector);
+    vault.withdraw(1e6);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Pause scope, every state-changing function: exactly the deposit, compound and onBoostReward
+  // paths stop with EnforcedPause; nothing else does, paused or not. (pause() itself is covered by
+  // test_Pause_SecondPauseStillReverts.)
+  // ---------------------------------------------------------------------------------------------
+
+  function test_PauseScope_EveryStateChangingFunction() public {
+    (bytes[] memory calls, bool[] memory pausable) = _allStateChangingCalls();
+    _assertPauseScope(calls, pausable, false);
+    _pause();
+    _assertPauseScope(calls, pausable, true);
+  }
+
+  function _assertPauseScope(bytes[] memory calls, bool[] memory pausable, bool paused) internal {
+    bytes memory enforced = abi.encodeWithSelector(PausableUpgradeable.EnforcedPause.selector);
+    for (uint256 i = 0; i < calls.length; i++) {
+      uint256 snap = vm.snapshotState();
+      vm.prank(stranger);
+      (bool ok, bytes memory ret) = address(vault).call(calls[i]);
+      bool stoppedByPause = !ok && keccak256(ret) == keccak256(enforced);
+      assertEq(stoppedByPause, paused && pausable[i], vm.toString(bytes4(calls[i])));
+      vm.revertToState(snap);
+    }
+  }
+
+  function _allStateChangingCalls() internal view returns (bytes[] memory c, bool[] memory p) {
+    c = new bytes[](27);
+    p = new bool[](27);
+    address[] memory one = new address[](1);
+    uint256[] memory amt = new uint256[](1);
+    one[0] = alice;
+    amt[0] = 1;
+    (c[0], p[0]) = (abi.encodeCall(vault.deposit, (1e6)), true);
+    (c[1], p[1]) = (abi.encodeCall(vault.depositWithPermit, (alice, 1e6, block.timestamp, 0, 0, 0)), true);
+    (c[2], p[2]) = (abi.encodeCall(vault.depositWithAuthorization, (alice, 1e6, 0, 1, 0, '')), true);
+    (c[3], p[3]) = (abi.encodeCall(vault.compound, (alice)), true);
+    (c[4], p[4]) = (abi.encodeCall(vault.compoundMany, (one)), true);
+    (c[5], p[5]) = (abi.encodeCall(vault.onBoostReward, (address(usdsc), 1)), true);
+    c[6] = abi.encodeCall(vault.withdraw, (1));
+    c[7] = abi.encodeCall(vault.withdrawAll, ());
+    c[8] = abi.encodeCall(vault.claim, ());
+    c[9] = abi.encodeCall(vault.onBoostCredit, (1, one, amt));
+    c[10] = abi.encodeCall(vault.onYield, (1));
+    c[11] = abi.encodeCall(vault.unpause, ());
+    c[12] = abi.encodeCall(vault.acceptOwnership, ());
+    c[13] = abi.encodeCall(vault.transferOwnership, (alice));
+    c[14] = abi.encodeCall(vault.initialize, (alice, alice, alice, alice, alice, alice));
+    c[15] = abi.encodeCall(vault.initializeV2, (alice, 1));
+    c[16] = abi.encodeCall(vault.recoverERC20, (alice, alice, 1));
+    c[17] = abi.encodeCall(vault.setBlacklisted, (alice, true));
+    c[18] = abi.encodeCall(vault.setBoostKeeper, (alice));
+    c[19] = abi.encodeCall(vault.setBoostRewardKeeper, (alice));
+    c[20] = abi.encodeCall(vault.setMaxBoostPerBatch, (1));
+    c[21] = abi.encodeCall(vault.setPauser, (alice));
+    c[22] = abi.encodeCall(vault.setTreasury, (alice));
+    c[23] = abi.encodeCall(vault.setYieldRedistributor, (alice));
+    c[24] = abi.encodeCall(vault.sweepNative, (payable(alice), 1));
+    c[25] = abi.encodeCall(vault.sweepSurplusToTreasury, ());
+    c[26] = abi.encodeCall(vault.pause, ());
   }
 
   // ---------------------------------------------------------------------------------------------
